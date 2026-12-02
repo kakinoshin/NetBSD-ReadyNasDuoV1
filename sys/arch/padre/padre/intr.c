@@ -5,7 +5,7 @@
  *
  * PSR.PIL is a single global-disable bit and trap levels are fixed per line,
  * so IPLs exist only in software: ipl_mask_[hl] holds, for each IPL, the lines
- * allowed at that IPL, and spl writes those to the INTC.
+ * allowed at that IPL. The INTC masks stay open and spl defers in software.
  */
 
 #include <sys/cdefs.h>
@@ -42,25 +42,34 @@ struct intrhand {
 	int	ih_ipl;
 };
 
+/* The level triggered lines, as Linux's irq.c sets them up. */
+#define	INTR_LEVEL_L	0x0fff0c00	/* 10, 11, GPIO 16 to PCI 27 */
+#define	INTR_LEVEL_H	0x00001b00	/* GMAC 40, 41, LP 43, 44 */
+
 static struct intrhand *intrhand[NIRQ];
 static int intr_ipl[NIRQ];
-static uint32_t ipl_mask_h[NIPL], ipl_mask_l[NIPL];
+static uint32_t ipl_mask_h[NIPL], ipl_mask_l[NIPL]; /* lines above IPL i */
+static uint32_t intr_en_h, intr_en_l;		/* lines with a handler */
+static uint32_t intr_pend_h, intr_pend_l;	/* waiting for the IPL to drop */
 u_int padre_intr_count[NIRQ];	/* bring-up statistics */
 struct trapframe *padre_intr_tf;	/* the latest interrupted frame */
 
 /*
+ * The lines with a handler are open, except pending level lines, which
+ * would trap again until their handler has run.
+ *
  * Linux writes the masks and the bug 505 word with interrupts off. Without
  * that, the timer line once stopped being taken under NFS load until another
  * interrupt rewrote the masks; this is the suspected cause.
  */
-static inline void
-intc_setmask(int ipl)
+static void
+intc_setmask(void)
 {
 	const int psr = getpsr();
 
 	setpsr(psr | PSR_PIL);
-	INTC_MASK_H = ipl_mask_h[ipl];
-	INTC_MASK_L = ipl_mask_l[ipl];
+	INTC_MASK_H = intr_en_h & ~(intr_pend_h & INTR_LEVEL_H);
+	INTC_MASK_L = intr_en_l & ~(intr_pend_l & INTR_LEVEL_L);
 	INTC_SYNC = 0;
 	setpsr(psr);
 }
@@ -71,7 +80,7 @@ padre_intr_init(void)
 {
 
 	curcpu()->ci_cpl = IPL_HIGH;
-	intc_setmask(IPL_HIGH);
+	intc_setmask();
 	INTC_FORCE_H = 0;
 	INTC_FORCE_L = 0;
 	INTC_CAUSE_H = 0xffffffff;
@@ -85,28 +94,35 @@ cpu_intr_p(void)
 	return curcpu()->ci_idepth != 0;
 }
 
+/*
+ * spl only moves ci_cpl, as on x86 and in arm/pic. An interrupt the current
+ * IPL holds off is marked pending by padre_intr_dispatch() and runs here once
+ * the IPL drops below it. Masking the lines in the INTC instead lost
+ * interrupts: the SATA lines are edge triggered, and an edge that came while
+ * its line was masked was never seen.
+ */
 int
 splraiseipl(ipl_cookie_t icookie)
 {
 	struct cpu_info * const ci = curcpu();
 	const int s = ci->ci_cpl;
 
-	if (icookie._ipl > s) {
+	if (icookie._ipl > s)
 		ci->ci_cpl = icookie._ipl;
-		intc_setmask(icookie._ipl);
-	}
 	return s;
 }
+
+static void intr_replay(struct cpu_info *);
 
 void
 splx(int s)
 {
 	struct cpu_info * const ci = curcpu();
 
-	if (s != ci->ci_cpl) {
-		ci->ci_cpl = s;
-		intc_setmask(s);
-	}
+	ci->ci_cpl = s;
+	if (__predict_false(((intr_pend_h & ipl_mask_h[s]) |
+	    (intr_pend_l & ipl_mask_l[s])) != 0))
+		intr_replay(ci);
 }
 
 /*
@@ -141,6 +157,11 @@ padre_intr_establish(int irq, int ipl, int (*fun)(void *), void *arg)
 		else
 			*m &= ~bit;
 	}
+	if (irq >= 32)
+		intr_en_h |= bit;
+	else
+		intr_en_l |= bit;
+	intc_setmask();
 	splx(s);
 	return ih;
 }
@@ -149,46 +170,93 @@ static void
 intr_run(struct cpu_info *ci, int irq, struct trapframe *tf)
 {
 	struct intrhand *ih = intrhand[irq];
+	const int s = ci->ci_cpl;
 
-	if (ih == NULL) {
-		printf("stray interrupt %d\n", irq);
-		return;
-	}
 	padre_intr_count[irq]++;
 	ci->ci_cpl = intr_ipl[irq];
-	intc_setmask(intr_ipl[irq]);
 	for (; ih != NULL; ih = ih->ih_next)
 		(*ih->ih_fun)(ih->ih_arg != NULL ? ih->ih_arg : tf);
+	ci->ci_cpl = s;
 }
 
+/*
+ * Run the pending lines the current IPL lets through, with PIL set. A level
+ * line's cause is cleared after its handler, as Linux's end_padre_irq_lv
+ * does, and the line opened again.
+ */
+static void
+intr_run_pending(struct cpu_info *ci, struct trapframe *tf)
+{
+	uint32_t m, bit;
+	bool level;
+	int irq;
+
+	for (;;) {
+		if ((m = intr_pend_h & ipl_mask_h[ci->ci_cpl]) != 0) {
+			irq = 32 + ffs(m) - 1;
+			bit = 1U << (irq - 32);
+			intr_pend_h &= ~bit;
+			level = (INTR_LEVEL_H & bit) != 0;
+		} else if ((m = intr_pend_l & ipl_mask_l[ci->ci_cpl]) != 0) {
+			irq = ffs(m) - 1;
+			bit = 1U << irq;
+			intr_pend_l &= ~bit;
+			level = (INTR_LEVEL_L & bit) != 0;
+		} else
+			break;
+		intr_run(ci, irq, tf);
+		if (level) {
+			if (irq >= 32)
+				INTC_CAUSE_H = bit;
+			else
+				INTC_CAUSE_L = bit;
+			intc_setmask();
+		}
+	}
+}
+
+/* splx() found a pending line: run it as padre_intr_dispatch() would. */
+static void
+intr_replay(struct cpu_info *ci)
+{
+	const int psr = getpsr();
+	struct trapframe tf;
+
+	memset(&tf, 0, sizeof(tf));
+	tf.tf_psr = psr;
+	tf.tf_pc = (int)__builtin_return_address(0);
+	tf.tf_npc = tf.tf_pc + 4;
+	setpsr(psr | PSR_PIL);
+	ci->ci_idepth++;
+	intr_run_pending(ci, &tf);
+	ci->ci_idepth--;
+	setpsr(psr);
+}
+
+/*
+ * Called from the trap with PIL set. Every line that trapped is marked
+ * pending; those above the current IPL run now and the rest wait for
+ * splx(). An edge line's cause is cleared first, so that an edge during the
+ * handler is kept; a pending level line is masked until its handler runs.
+ */
 void
 padre_intr_dispatch(struct trapframe *tf)
 {
 	struct cpu_info * const ci = curcpu();
-	const int s = ci->ci_cpl;
-	uint32_t pend;
-	int bit;
+	const uint32_t h = INTC_CAUSE_H & intr_en_h;
+	const uint32_t l = INTC_CAUSE_L & intr_en_l;
 
 	ci->ci_idepth++;
 	padre_intr_tf = tf;
 	padre_stack_check();
 
-	pend = INTC_CAUSE_H & ipl_mask_h[s];
-	INTC_CAUSE_H = pend;
-	while ((bit = ffs(pend)) != 0) {
-		pend &= ~(1U << (bit - 1));
-		intr_run(ci, 32 + bit - 1, tf);
-	}
-
-	pend = INTC_CAUSE_L & ipl_mask_l[s];
-	INTC_CAUSE_L = pend;
-	while ((bit = ffs(pend)) != 0) {
-		pend &= ~(1U << (bit - 1));
-		intr_run(ci, bit - 1, tf);
-	}
-
-	ci->ci_cpl = s;
-	intc_setmask(s);
+	INTC_CAUSE_H = h & ~INTR_LEVEL_H;
+	INTC_CAUSE_L = l & ~INTR_LEVEL_L;
+	intr_pend_h |= h;
+	intr_pend_l |= l;
+	intr_run_pending(ci, tf);
+	if (((intr_pend_h & INTR_LEVEL_H) | (intr_pend_l & INTR_LEVEL_L)) != 0)
+		intc_setmask();
 	ci->ci_idepth--;
 }
 
